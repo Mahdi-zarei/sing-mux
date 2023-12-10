@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
@@ -28,6 +29,10 @@ type Client struct {
 	padding        bool
 	access         sync.Mutex
 	connections    list.List[*clientSession]
+	lastActive     time.Time
+	closeChan      chan struct{}
+	checkIdle      chan struct{}
+	checkDone      chan struct{}
 	brutal         BrutalOptions
 	closeIdle      atomic.Bool
 }
@@ -93,6 +98,9 @@ func NewClient(options Options) (*Client, error) {
 		minStreams:     options.MinStreams,
 		maxStreams:     options.MaxStreams,
 		padding:        options.Padding,
+		closeChan:      make(chan struct{}),
+		checkIdle:      make(chan struct{}),
+		checkDone:      make(chan struct{}),
 		brutal:         options.Brutal,
 	}
 	if client.dialer == nil {
@@ -108,7 +116,56 @@ func NewClient(options Options) (*Client, error) {
 	default:
 		return nil, E.New("unknown protocol: " + options.Protocol)
 	}
+
+	go client.watchClientConns()
+
 	return client, nil
+}
+
+func (c *Client) GetClientIdleTime() time.Duration {
+	c.checkIdle <- struct{}{}
+	<-c.checkDone
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.lastActive.IsZero() {
+		return 0
+	}
+	return time.Since(c.lastActive)
+}
+
+func (c *Client) watchClientConns() {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closeChan:
+			return
+		case <-ticker.C:
+			c.updateLastActive()
+		case <-c.checkIdle:
+			c.updateLastActive()
+			c.checkDone <- struct{}{}
+		}
+	}
+}
+
+func (c *Client) updateLastActive() {
+	c.access.Lock()
+	defer c.access.Unlock()
+	for element := c.connections.Front(); element != nil; {
+		if element.Value.IsClosed() {
+			element.Value.Close()
+			element.Value.element = nil
+			nextElement := element.Next()
+			c.connections.Remove(element)
+			element = nextElement
+			continue
+		}
+		element = element.Next()
+	}
+	if c.connections.IsEmpty() && c.lastActive.IsZero() {
+		c.lastActive = time.Now()
+	}
 }
 
 func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -264,6 +321,7 @@ func (c *Client) offerNew(ctx context.Context) *clientSession {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), TCPTimeout)
 	session := &clientSession{ready: make(chan struct{}), cancel: cancel}
 	session.element = c.connections.PushBack(session)
+	c.lastActive = time.Time{}
 	go func() {
 		muxSession, err := c.dialSession(ctx)
 		cancel()
@@ -392,5 +450,10 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) Close() error {
 	c.Reset()
+	select {
+	case <-c.closeChan:
+	default:
+		close(c.closeChan)
+	}
 	return nil
 }
